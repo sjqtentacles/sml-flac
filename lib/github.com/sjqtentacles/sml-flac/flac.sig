@@ -34,7 +34,9 @@ sig
 
   (* `channels` is 2 for the three stereo-decorrelation modes. `bitsPerSample`
      is 0 when the frame defers to STREAMINFO. Raises `Format` on a reserved
-     channel or bit-depth code, or when `v` holds no 4 bytes at the offset. *)
+     block-size, channel or bit-depth code, or when `v` holds no 4 bytes at the
+     offset. A block size stored in the header itself (codes 6 and 7) follows
+     the coded frame or sample number, so for those `v` must reach that far. *)
   val parseFrameHeader : Word8Vector.vector -> int -> frameHeader
 
   (* Stub: returns empty residual samples; tested for callability. *)

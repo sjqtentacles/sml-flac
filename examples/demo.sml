@@ -30,9 +30,9 @@ val chunk = F.streamInfoAsChunk si
 val () = print ("streamInfo as RIFF chunk: id=" ^ #id chunk
                 ^ " dataLen=" ^ Int.toString (String.size (#data chunk)) ^ "\n")
 
-(* Hand-built frame header: sync 0xFF 0xF8, block-size code 8 (1024),
+(* Hand-built frame header: sync 0xFF 0xF8, block-size code 10 (1024),
    sample-rate code 9 (44100), channels-1=1, bits code 4 (16 bps). *)
-val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wx89, 0wx18]
+val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wxA9, 0wx18]
 val fh = F.parseFrameHeader frameBytes 0
 val () = print ("frame header: blockSize=" ^ Int.toString (#blockSize fh)
                 ^ " sampleRate=" ^ Int.toString (#sampleRate fh)

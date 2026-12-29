@@ -105,11 +105,51 @@ struct
   type frameHeader =
     { blockSize : int, sampleRate : int, channels : int, bitsPerSample : int }
 
-  fun blockSizeFromCode code =
-      case code of
-          1 => 192 | 2 => 576 | 3 => 1152 | 4 => 2304 | 5 => 4608
-        | 6 => 256 | 7 => 512 | 8 => 1024 | 9 => 2048 | 10 => 4096
-        | 11 => 8192 | 12 => 16384 | 13 => 32768 | _ => 0
+  (* Offset just past the coded number at `off`: a UTF-8-like code of 1 to 7
+     bytes (RFC 9639 section 9.1.5). *)
+  fun skipCodedNumber v off =
+      let
+        fun byte i =
+            if i < Word8Vector.length v then Word8Vector.sub (v, i)
+            else raise Format "frame header too short"
+        val b = byte off
+        val extra =
+            if b < 0wx80 then 0
+            else if b < 0wxC0 then raise Format "bad coded number"
+            else if b < 0wxE0 then 1 else if b < 0wxF0 then 2
+            else if b < 0wxF8 then 3 else if b < 0wxFC then 4
+            else if b < 0wxFE then 5 else if b < 0wxFF then 6
+            else raise Format "bad coded number"
+        fun go (i, 0) = i
+          | go (i, k) =
+              if Word8.andb (byte i, 0wxC0) = 0wx80 then go (i + 1, k - 1)
+              else raise Format "bad coded number"
+      in go (off + 1, extra) end
+
+  (* RFC 9639 sections 9.1.1 and 9.1.6. Codes 6 and 7 store the size minus 1
+     in 8 or 16 bits after the coded number, which starts 4 bytes into the
+     frame. *)
+  fun blockSizeFromCode v off code =
+      let
+        fun stored bytes =
+            let val at = skipCodedNumber v (off + 4)
+            in
+              if at + bytes > Word8Vector.length v then raise Format "frame header too short"
+              else if bytes = 1 then Word8.toInt (Word8Vector.sub (v, at)) + 1
+              else
+                case Word8.toInt (Word8Vector.sub (v, at)) * 256
+                     + Word8.toInt (Word8Vector.sub (v, at + 1)) of
+                    65535 => raise Format "forbidden block size"
+                  | n => n + 1
+            end
+      in
+        case code of
+            1 => 192 | 2 => 576 | 3 => 1152 | 4 => 2304 | 5 => 4608
+          | 6 => stored 1 | 7 => stored 2
+          | 8 => 256 | 9 => 512 | 10 => 1024 | 11 => 2048 | 12 => 4096
+          | 13 => 8192 | 14 => 16384 | 15 => 32768
+          | _ => raise Format "reserved block size"
+      end
 
   fun sampleRateFromCode code =
       case code of
@@ -140,7 +180,7 @@ struct
         in
           if Word8.andb (Word8.fromInt b1, 0wxFC) <> 0wxF8 then raise Format "bad sync"
           else
-            { blockSize = blockSizeFromCode (b2 div 16)
+            { blockSize = blockSizeFromCode v off (b2 div 16)
             , sampleRate = sampleRateFromCode (b2 mod 16)
             , channels = channelsFromCode (b3 div 16)
             , bitsPerSample = bitsFromCode ((b3 div 2) mod 8)

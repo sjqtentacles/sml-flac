@@ -37,7 +37,7 @@ struct
     val () = checkInt "round-trip channels" (#channels si2, #channels roundTrip)
 
     val () = section "frame header"
-    val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wxA9, 0wx21]
+    val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wxC9, 0wx21]
     val hdr = F.parseFrameHeader frameBytes 0
     val () = checkInt "frame block 4096" (4096, #blockSize hdr)
     val () = checkInt "frame rate 44100" (44100, #sampleRate hdr)
@@ -52,6 +52,31 @@ struct
          checkInt ("bits code " ^ Int.toString code)
            (want, field (fn () => #bitsPerSample (header (Word8.fromInt (16 + 2 * code))))))
       [(0, 0), (1, 8), (2, 12), (3, ~1), (4, 16), (5, 20), (6, 24), (7, 32)]
+
+    val () = section "frame header: block size codes (RFC 9639 9.1.1, 9.1.6)"
+    fun blockSize (code, tail) =
+      field (fn () => #blockSize (F.parseFrameHeader
+        (Word8Vector.fromList ([0wxFF, 0wxF8, Word8.fromInt (16 * code + 9), 0wx18] @ tail)) 0))
+    val () = List.app
+      (fn (code, want) => checkInt ("block code " ^ Int.toString code) (want, blockSize (code, [])))
+      [(0, ~1), (1, 192), (2, 576), (3, 1152), (4, 2304), (5, 4608), (8, 256), (9, 512),
+       (10, 1024), (11, 2048), (12, 4096), (13, 8192), (14, 16384), (15, 32768)]
+    val () = List.app
+      (fn (name, code, tail, want) => checkInt name (want, blockSize (code, tail)))
+      [ ("8-bit size, 1-byte number", 6, [0wx05, 0wx63], 100)
+      , ("8-bit size, largest", 6, [0wx00, 0wxFF], 256)
+      , ("16-bit size, 1-byte number", 7, [0wx7F, 0wx03, 0wxE7], 1000)
+      , ("16-bit size, 2-byte number", 7, [0wxC2, 0wx80, 0wx03, 0wxE7], 1000)
+      , ("8-bit size, 7-byte number", 6, [0wxFE, 0wx80, 0wx80, 0wx80, 0wx80, 0wx80, 0wx80, 0wx0F], 16)
+      , ("16-bit size, largest", 7, [0wx00, 0wxFF, 0wxFE], 65535)
+      , ("65536 is forbidden", 7, [0wx00, 0wxFF, 0wxFF], ~1)
+      , ("no coded number", 6, [], ~1)
+      , ("no 8-bit size", 6, [0wx00], ~1)
+      , ("half a 16-bit size", 7, [0wx00, 0wx03], ~1)
+      , ("truncated coded number", 6, [0wxE0, 0wx80], ~1)
+      , ("continuation byte first", 6, [0wx80, 0wx63], ~1)
+      , ("coded number FF", 6, [0wxFF, 0wx63], ~1)
+      , ("bad continuation byte", 6, [0wxC2, 0wx00, 0wx63], ~1) ]
 
     val () = section "frame header: channel codes (RFC 9639 9.1.3)"
     val () = List.app

@@ -20,11 +20,9 @@ struct
       + (Word8.toInt (Word8Vector.sub (v, off + 1)) * 256)
       + Word8.toInt (Word8Vector.sub (v, off + 2))
 
+  (* 32-bit fields are LargeInt: they do not fit MLton's default int *)
   fun u32 v off =
-      (Word8.toInt (Word8Vector.sub (v, off)) * 16777216)
-      + (Word8.toInt (Word8Vector.sub (v, off + 1)) * 65536)
-      + (Word8.toInt (Word8Vector.sub (v, off + 2)) * 256)
-      + Word8.toInt (Word8Vector.sub (v, off + 3))
+      LargeInt.fromInt (u16 v off) * 65536 + LargeInt.fromInt (u16 v (off + 2))
 
   fun putU16 n =
       Word8.fromInt ((n div 256) mod 256) :: Word8.fromInt (n mod 256) :: []
@@ -34,11 +32,9 @@ struct
       :: Word8.fromInt ((n div 256) mod 256)
       :: Word8.fromInt (n mod 256) :: []
 
-  fun putU32 n =
-      Word8.fromInt ((n div 16777216) mod 256)
-      :: Word8.fromInt ((n div 65536) mod 256)
-      :: Word8.fromInt ((n div 256) mod 256)
-      :: Word8.fromInt (n mod 256) :: []
+  fun putU32 (n : LargeInt.int) =
+      putU16 (LargeInt.toInt ((n div 65536) mod 65536))
+      @ putU16 (LargeInt.toInt (n mod 65536))
 
   type streamInfo =
     { minBlockSize : int
@@ -61,11 +57,10 @@ struct
           val maxFs = u24 data (off + 7)
           val w0 = u32 data (off + 10)
           val w1 = u32 data (off + 14)
-          val sr = w0 div 4096
-          val ch = ((w0 div 512) mod 8) + 1
-          val bps = ((w0 div 16) mod 32) + 1
-          val hi = w0 mod 16
-          val total = LargeInt.+ (LargeInt.fromInt hi * 4294967296, LargeInt.fromInt w1)
+          val sr = LargeInt.toInt (w0 div 4096)
+          val ch = LargeInt.toInt ((w0 div 512) mod 8) + 1
+          val bps = LargeInt.toInt ((w0 div 16) mod 32) + 1
+          val total = (w0 mod 16) * 4294967296 + w1
         in
           { minBlockSize = minBs, maxBlockSize = maxBs
           , minFrameSize = minFs, maxFrameSize = maxFs
@@ -75,6 +70,7 @@ struct
 
   fun parseStreamInfo v =
       if not (isFlac v) then raise Format "missing fLaC magic"
+      else if Word8Vector.length v < 8 then raise Format "STREAMINFO too short"
       else
         let
           val b0 = Word8.toInt (Word8Vector.sub (v, 4))
@@ -94,9 +90,10 @@ struct
             , totalSamples = total } = si
         val ch = channels - 1
         val bps = bitsPerSample - 1
-        val hi = LargeInt.toInt (LargeInt.div (total, 4294967296))
-        val lo = LargeInt.toInt (LargeInt.mod (total, 4294967296))
-        val w0 = (sr * 4096) + (ch * 512) + (bps * 16) + hi
+        val hi = LargeInt.div (total, 4294967296)
+        val lo = LargeInt.mod (total, 4294967296)
+        val w0 = LargeInt.fromInt sr * 4096 + LargeInt.fromInt ch * 512
+                 + LargeInt.fromInt bps * 16 + hi
         val dataBytes =
             putU16 minBs @ putU16 maxBs
             @ putU24 minFs @ putU24 maxFs
@@ -120,12 +117,20 @@ struct
         | 4 => 8000 | 5 => 16000 | 6 => 22050 | 7 => 24000
         | 8 => 32000 | 9 => 44100 | 10 => 48000 | 11 => 96000 | _ => 0
 
+  (* RFC 9639 section 9.1.4; 0 stands for "see STREAMINFO" *)
   fun bitsFromCode code =
       case code of
-          0 => 8 | 1 => 12 | 2 => 16 | 3 => 20 | 4 => 24 | _ => 0
+          0 => 0 | 1 => 8 | 2 => 12 | 4 => 16 | 5 => 20 | 6 => 24 | 7 => 32
+        | _ => raise Format "reserved bit depth"
+
+  (* RFC 9639 section 9.1.3; 8-10 are left/side, side/right and mid/side *)
+  fun channelsFromCode code =
+      if code <= 7 then code + 1
+      else if code <= 10 then 2
+      else raise Format "reserved channel assignment"
 
   fun parseFrameHeader v off =
-      if Word8Vector.length v < off + 4 then raise Format "frame header too short"
+      if off < 0 orelse off > Word8Vector.length v - 4 then raise Format "frame header too short"
       else if Word8Vector.sub (v, off) <> 0wxFF then raise Format "frame sync"
       else
         let
@@ -137,7 +142,7 @@ struct
           else
             { blockSize = blockSizeFromCode (b2 div 16)
             , sampleRate = sampleRateFromCode (b2 mod 16)
-            , channels = (b3 div 16) + 1
+            , channels = channelsFromCode (b3 div 16)
             , bitsPerSample = bitsFromCode ((b3 div 2) mod 8)
             }
         end

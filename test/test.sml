@@ -37,7 +37,7 @@ struct
     val () = checkInt "round-trip channels" (#channels si2, #channels roundTrip)
 
     val () = section "frame header"
-    val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wxC9, 0wx21]
+    val frameBytes = Word8Vector.fromList [0wxFF, 0wxF8, 0wxC9, 0wx20]
     val hdr = F.parseFrameHeader frameBytes 0
     val () = checkInt "frame block 4096" (4096, #blockSize hdr)
     val () = checkInt "frame rate 44100" (44100, #sampleRate hdr)
@@ -85,6 +85,34 @@ struct
            (want, field (fn () => #channels (header (Word8.fromInt (16 * code + 8))))))
       [(0, 1), (1, 2), (7, 8), (8, 2), (9, 2), (10, 2), (11, ~1), (15, ~1)]
 
+    val () = section "frame header: sample rate codes (RFC 9639 9.1.2, 9.1.7)"
+    fun rate (blockCode, code, tail) =
+      field (fn () => #sampleRate (F.parseFrameHeader
+        (Word8Vector.fromList ([0wxFF, 0wxF8, Word8.fromInt (16 * blockCode + code), 0wx18] @ tail)) 0))
+    val () = List.app
+      (fn (code, want) => checkInt ("rate code " ^ Int.toString code) (want, rate (12, code, [])))
+      [(0, 0), (1, 88200), (2, 176400), (3, 192000), (4, 8000), (5, 16000), (6, 22050),
+       (7, 24000), (8, 32000), (9, 44100), (10, 48000), (11, 96000), (15, ~1)]
+    val () = List.app
+      (fn (name, blockCode, code, tail, want) => checkInt name (want, rate (blockCode, code, tail)))
+      [ ("kHz in 8 bits", 12, 12, [0wx00, 0wx30], 48000)
+      , ("Hz in 16 bits", 12, 13, [0wx00, 0wxAC, 0wx44], 44100)
+      , ("tens of Hz in 16 bits", 12, 14, [0wx00, 0wx11, 0wx3A], 44100)
+      , ("largest tens of Hz", 12, 14, [0wx00, 0wxFF, 0wxFF], 655350)
+      , ("after an 8-bit block size", 6, 13, [0wx00, 0wx63, 0wxAC, 0wx44], 44100)
+      , ("after a 16-bit block size", 7, 12, [0wx00, 0wx03, 0wxE7, 0wx30], 48000)
+      , ("after a 2-byte number", 12, 12, [0wxC2, 0wx80, 0wx30], 48000)
+      , ("no stored rate", 12, 12, [0wx00], ~1)
+      , ("half a stored rate", 12, 13, [0wx00, 0wxAC], ~1) ]
+
+    val () = section "frame header: reserved bits"
+    fun block bytes = field (fn () => #blockSize (F.parseFrameHeader (Word8Vector.fromList bytes) 0))
+    val () = checkInt "fixed block size stream" (4096, block [0wxFF, 0wxF8, 0wxC9, 0wx18])
+    val () = checkInt "variable block size stream" (4096, block [0wxFF, 0wxF9, 0wxC9, 0wx18])
+    val () = checkInt "bit after the sync code" (~1, block [0wxFF, 0wxFA, 0wxC9, 0wx18])
+    val () = checkInt "and with variable block size" (~1, block [0wxFF, 0wxFB, 0wxC9, 0wx18])
+    val () = checkInt "last bit of byte 3" (~1, block [0wxFF, 0wxF8, 0wxC9, 0wx19])
+
     val () = section "STREAMINFO fields past 31 bits"
     fun wide (rate, total) =
       { minBlockSize = 4096, maxBlockSize = 4096, minFrameSize = 0, maxFrameSize = 0
@@ -102,8 +130,43 @@ struct
         in List.tabulate (5, fn i => Word8Vector.sub (e, 17 + i)) = [0wxF0, 0wx80, 0w0, 0w0, 0w0] end)
        handle _ => false)
 
-    val () = section "short input raises Format"
     fun isFormat f = (ignore (f ()); false) handle F.Format _ => true | _ => false
+    val () = section "STREAMINFO field ranges"
+    fun info (minBs, maxBs, minFs, maxFs) (rate, ch, bps, total) : F.streamInfo =
+      { minBlockSize = minBs, maxBlockSize = maxBs, minFrameSize = minFs, maxFrameSize = maxFs
+      , sampleRate = rate, channels = ch, bitsPerSample = bps, totalSamples = total }
+    val sizes = info (4096, 4096, 0, 0) and format = (44100, 2, 16, 0)
+    fun refused si = isFormat (fn () => F.encodeStreamInfo si)
+    val () = List.app (fn (name, si) => check ("accepts " ^ name) (survives si))
+      [ ("the smallest values", info (16, 16, 0, 0) (0, 1, 4, 0))
+      , ("the largest values",
+         info (65535, 65535, 16777215, 16777215) (1048575, 8, 32, 68719476735)) ]
+    val () = List.app (fn (name, si) => check ("refuses " ^ name) (refused si))
+      [ ("minimum block size 15", info (15, 4096, 0, 0) format)
+      , ("maximum block size 65536", info (4096, 65536, 0, 0) format)
+      , ("minimum block size above maximum", info (512, 256, 0, 0) format)
+      , ("minimum frame size -1", info (4096, 4096, ~1, 0) format)
+      , ("maximum frame size 2^24", info (4096, 4096, 0, 16777216) format)
+      , ("sample rate -1", sizes (~1, 2, 16, 0))
+      , ("sample rate 2^20", sizes (1048576, 2, 16, 0))
+      , ("0 channels", sizes (44100, 0, 16, 0))
+      , ("9 channels", sizes (44100, 9, 16, 0))
+      , ("3 bits", sizes (44100, 2, 3, 0))
+      , ("33 bits", sizes (44100, 2, 33, 0))
+      , ("-1 samples", sizes (44100, 2, 16, ~1))
+      , ("2^36 samples", sizes (44100, 2, 16, 68719476736)) ]
+    (* the same limits on input: overwrite two bytes of a good stream *)
+    fun patched (at, x, y) =
+      Word8Vector.fromList (List.tabulate (Word8Vector.length flac, fn i =>
+        if i = at then x else if i = at + 1 then y else Word8Vector.sub (flac, i)))
+    fun parses v = not (isFormat (fn () => F.parseStreamInfo v))
+    val () = check "parse: minimum block size 16" (parses (patched (8, 0wx00, 0wx10)))
+    val () = check "parse: minimum block size 15" (not (parses (patched (8, 0wx00, 0wx0F))))
+    val () = check "parse: minimum above maximum" (not (parses (patched (8, 0wx10, 0wx01))))
+    val () = check "parse: 4 bits" (parses (patched (20, 0wx42, 0wx30)))
+    val () = check "parse: 3 bits" (not (parses (patched (20, 0wx42, 0wx20))))
+
+    val () = section "short input raises Format"
     val () = check "magic only" (isFormat (fn () => F.parseStreamInfo F.magic))
     val () = check "7 bytes" (isFormat (fn () =>
                F.parseStreamInfo (Word8Vector.concat [F.magic, Word8Vector.fromList [0wx80, 0w0, 0w0]])))

@@ -22,6 +22,10 @@ sig
     , totalSamples : LargeInt.int
     }
 
+  (* Both raise `Format` on values outside RFC 9639 section 8.2: block sizes
+     16-65535 with minimum <= maximum, and 4-32 bits per sample. Encoding also
+     refuses what does not fit its field: frame sizes 0-16777215, sample rate
+     0-1048575, 1-8 channels, 0 to 2^36-1 total samples. *)
   val parseStreamInfo : Word8Vector.vector -> streamInfo
   val encodeStreamInfo : streamInfo -> Word8Vector.vector
 
@@ -33,10 +37,11 @@ sig
     }
 
   (* `channels` is 2 for the three stereo-decorrelation modes. `bitsPerSample`
-     is 0 when the frame defers to STREAMINFO. Raises `Format` on a reserved
-     block-size, channel or bit-depth code, or when `v` holds no 4 bytes at the
-     offset. A block size stored in the header itself (codes 6 and 7) follows
-     the coded frame or sample number, so for those `v` must reach that far. *)
+     and `sampleRate` are 0 when the frame defers to STREAMINFO. Raises `Format`
+     on a reserved or forbidden code, when a reserved bit is set, or when `v`
+     holds no 4 bytes at the offset. A block size (codes 6 and 7) or sample rate
+     (codes 12-14) stored in the header itself follows the coded frame or sample
+     number, so for those `v` must reach that far. *)
   val parseFrameHeader : Word8Vector.vector -> int -> frameHeader
 
   (* Stub: returns empty residual samples; tested for callability. *)

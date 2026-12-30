@@ -47,6 +47,27 @@ struct
     , totalSamples : LargeInt.int
     }
 
+  (* The limits of RFC 9639 section 8.2 that the field widths do not imply *)
+  fun checkStreamInfo (si : streamInfo) =
+      let
+        fun range (what, n, lo, hi) =
+            if n < lo orelse n > hi then raise Format ("STREAMINFO " ^ what ^ " out of range")
+            else ()
+      in
+        range ("minimum block size", #minBlockSize si, 16, 65535);
+        range ("maximum block size", #maxBlockSize si, 16, 65535);
+        if #minBlockSize si > #maxBlockSize si
+        then raise Format "STREAMINFO minimum block size above maximum" else ();
+        range ("bits per sample", #bitsPerSample si, 4, 32);
+        (* always true of parsed values *)
+        range ("minimum frame size", #minFrameSize si, 0, 16777215);
+        range ("maximum frame size", #maxFrameSize si, 0, 16777215);
+        range ("sample rate", #sampleRate si, 0, 1048575);
+        range ("channels", #channels si, 1, 8);
+        if #totalSamples si < 0 orelse #totalSamples si > 68719476735   (* 2^36 - 1 *)
+        then raise Format "STREAMINFO total samples out of range" else ()
+      end
+
   fun parseStreamInfoBlock data off =
       if Word8Vector.length data < off + 34 then raise Format "STREAMINFO too short"
       else
@@ -61,12 +82,12 @@ struct
           val ch = LargeInt.toInt ((w0 div 512) mod 8) + 1
           val bps = LargeInt.toInt ((w0 div 16) mod 32) + 1
           val total = (w0 mod 16) * 4294967296 + w1
-        in
-          { minBlockSize = minBs, maxBlockSize = maxBs
-          , minFrameSize = minFs, maxFrameSize = maxFs
-          , sampleRate = sr, channels = ch, bitsPerSample = bps
-          , totalSamples = total }
-        end
+          val si =
+            { minBlockSize = minBs, maxBlockSize = maxBs
+            , minFrameSize = minFs, maxFrameSize = maxFs
+            , sampleRate = sr, channels = ch, bitsPerSample = bps
+            , totalSamples = total }
+        in checkStreamInfo si; si end
 
   fun parseStreamInfo v =
       if not (isFlac v) then raise Format "missing fLaC magic"
@@ -84,6 +105,7 @@ struct
 
   fun encodeStreamInfo si =
       let
+        val () = checkStreamInfo si
         val { minBlockSize = minBs, maxBlockSize = maxBs
             , minFrameSize = minFs, maxFrameSize = maxFs
             , sampleRate = sr, channels, bitsPerSample
@@ -126,22 +148,22 @@ struct
               else raise Format "bad coded number"
       in go (off + 1, extra) end
 
+  (* The values that the block-size and sample-rate codes can put after the
+     coded number, which starts 4 bytes into the frame: first the block size,
+     then the sample rate. *)
+  fun storedAt v at bytes =
+      if at + bytes > Word8Vector.length v then raise Format "frame header too short"
+      else if bytes = 1 then Word8.toInt (Word8Vector.sub (v, at))
+      else u16 v at
+
   (* RFC 9639 sections 9.1.1 and 9.1.6. Codes 6 and 7 store the size minus 1
-     in 8 or 16 bits after the coded number, which starts 4 bytes into the
-     frame. *)
+     in 8 or 16 bits. *)
   fun blockSizeFromCode v off code =
       let
         fun stored bytes =
-            let val at = skipCodedNumber v (off + 4)
-            in
-              if at + bytes > Word8Vector.length v then raise Format "frame header too short"
-              else if bytes = 1 then Word8.toInt (Word8Vector.sub (v, at)) + 1
-              else
-                case Word8.toInt (Word8Vector.sub (v, at)) * 256
-                     + Word8.toInt (Word8Vector.sub (v, at + 1)) of
-                    65535 => raise Format "forbidden block size"
-                  | n => n + 1
-            end
+            case storedAt v (skipCodedNumber v (off + 4)) bytes of
+                65535 => raise Format "forbidden block size"
+              | n => n + 1
       in
         case code of
             1 => 192 | 2 => 576 | 3 => 1152 | 4 => 2304 | 5 => 4608
@@ -151,11 +173,21 @@ struct
           | _ => raise Format "reserved block size"
       end
 
-  fun sampleRateFromCode code =
-      case code of
-          0 => 0 | 1 => 88200 | 2 => 176400 | 3 => 192000
-        | 4 => 8000 | 5 => 16000 | 6 => 22050 | 7 => 24000
-        | 8 => 32000 | 9 => 44100 | 10 => 48000 | 11 => 96000 | _ => 0
+  (* RFC 9639 sections 9.1.2 and 9.1.7; 0 stands for "see STREAMINFO". Codes
+     12-14 store the rate in kHz, Hz or tens of Hz. *)
+  fun sampleRateFromCode v off blockCode code =
+      let
+        fun stored bytes =
+            let val sizeBytes = case blockCode of 6 => 1 | 7 => 2 | _ => 0
+            in storedAt v (skipCodedNumber v (off + 4) + sizeBytes) bytes end
+      in
+        case code of
+            0 => 0 | 1 => 88200 | 2 => 176400 | 3 => 192000
+          | 4 => 8000 | 5 => 16000 | 6 => 22050 | 7 => 24000
+          | 8 => 32000 | 9 => 44100 | 10 => 48000 | 11 => 96000
+          | 12 => stored 1 * 1000 | 13 => stored 2 | 14 => stored 2 * 10
+          | _ => raise Format "forbidden sample rate"
+      end
 
   (* RFC 9639 section 9.1.4; 0 stands for "see STREAMINFO" *)
   fun bitsFromCode code =
@@ -178,10 +210,12 @@ struct
           val b2 = Word8.toInt (Word8Vector.sub (v, off + 2))
           val b3 = Word8.toInt (Word8Vector.sub (v, off + 3))
         in
-          if Word8.andb (Word8.fromInt b1, 0wxFC) <> 0wxF8 then raise Format "bad sync"
+          (* 15 sync bits, then the blocking strategy bit *)
+          if Word8.andb (Word8.fromInt b1, 0wxFE) <> 0wxF8 then raise Format "bad sync"
+          else if b3 mod 2 <> 0 then raise Format "reserved header bit is set"
           else
             { blockSize = blockSizeFromCode v off (b2 div 16)
-            , sampleRate = sampleRateFromCode (b2 mod 16)
+            , sampleRate = sampleRateFromCode v off (b2 div 16) (b2 mod 16)
             , channels = channelsFromCode (b3 div 16)
             , bitsPerSample = bitsFromCode ((b3 div 2) mod 8)
             }

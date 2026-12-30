@@ -7,8 +7,7 @@ frame header parsing, and an LPC residual decode **stub** (tested empty).
 
 Builds on **sml-ogg** page framing patterns and **sml-riff** chunk idioms.
 **sml-fft** is vendored under `lib/` for future LPC work but is **not linked**
-in `flac.mlb` — loading FFT triggers Poly/ML FP codegen crashes (same class of
-issue as sml-geodesy).
+in `flac.mlb`, since nothing uses it yet.
 
 ## API sketch
 
